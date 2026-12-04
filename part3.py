@@ -681,11 +681,20 @@ async def hangman_listener(message: discord.Message):
 _prior_on_message = client.on_message
 
 
+async def _safe_call(coro_func, message: discord.Message, label: str):
+    """Runs one listener in isolation — an error here must never stop the
+    listeners chained after it."""
+    try:
+        await coro_func(message)
+    except Exception as e:
+        print(f"[{label}] on_message listener error: {e}")
+
+
 async def _part3_on_message(message: discord.Message):
-    await _prior_on_message(message)
-    await award_xp_on_message(message)
-    await guess_number_listener(message)
-    await hangman_listener(message)
+    await _safe_call(_prior_on_message, message, "part2/prior")
+    await _safe_call(award_xp_on_message, message, "xp")
+    await _safe_call(guess_number_listener, message, "guessnumber")
+    await _safe_call(hangman_listener, message, "hangman")
 
 
 client.on_message = _part3_on_message
