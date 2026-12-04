@@ -170,20 +170,33 @@ def save_json_file(path: str, data) -> None:
 
 
 warnings_data: dict = load_json_file(WARNINGS_FILE, {})  # "guild:user" -> [ {reason, by, at}, ... ]
-mod_actions: dict = load_json_file(MOD_ACTIONS_FILE, {})  # "guild:user" -> [ {type, reason, by, at}, ... ]
+mod_actions: dict = load_json_file(MOD_ACTIONS_FILE, {})  # "guild:user" -> [ {type, reason, by, at, case_id}, ... ]
+CASE_COUNTER_FILE = "case_counter.json"
+case_counters: dict = load_json_file(CASE_COUNTER_FILE, {})  # "guild_id" -> last case number used
+CASE_INDEX_FILE = "case_index.json"
+case_index: dict = load_json_file(CASE_INDEX_FILE, {})  # "guild_id:case_id" -> {"user_id", "type", "reason", "by", "at"}
 
 
-def log_mod_action(guild_id: int, user_id: int, action_type: str, reason: Optional[str], moderator) -> None:
+def log_mod_action(guild_id: int, user_id: int, action_type: str, reason: Optional[str], moderator) -> int:
+    gkey = str(guild_id)
+    case_counters[gkey] = case_counters.get(gkey, 0) + 1
+    case_id = case_counters[gkey]
+    save_json_file(CASE_COUNTER_FILE, case_counters)
+
+    entry = {
+        "type": action_type,
+        "reason": reason or "No reason given",
+        "by": str(moderator),
+        "at": discord.utils.utcnow().isoformat(),
+        "case_id": case_id,
+    }
     key = pkey(guild_id, user_id)
-    mod_actions.setdefault(key, []).append(
-        {
-            "type": action_type,
-            "reason": reason or "No reason given",
-            "by": str(moderator),
-            "at": discord.utils.utcnow().isoformat(),
-        }
-    )
+    mod_actions.setdefault(key, []).append(entry)
     save_json_file(MOD_ACTIONS_FILE, mod_actions)
+
+    case_index[f"{guild_id}:{case_id}"] = {**entry, "user_id": user_id}
+    save_json_file(CASE_INDEX_FILE, case_index)
+    return case_id
 blockwords: dict = load_json_file(BLOCKWORDS_FILE, {})  # "guild_id" -> [word, ...]
 blockinvites: dict = load_json_file(BLOCKINVITES_FILE, {})  # "guild_id" -> True/False
 relay_blocklist: dict = load_json_file(RELAY_BLOCKLIST_FILE, {})  # "guild_id" -> [channel_id, ...]
@@ -855,19 +868,32 @@ verify_emoji_panels: dict = load_json_file(VERIFY_EMOJI_PANELS_FILE, {})  # "mes
 VERIFY_STATS_FILE = "verify_stats.json"
 verify_stats: dict = load_json_file(VERIFY_STATS_FILE, {})  # "guild_id" -> {"approved": n, "denied": n}
 
+VERIFY_PLATFORM_FILE = "verify_platform.json"
+# "guild_id" -> {"label": "TikTok", "placeholder": "@yourname", "url_template": "https://tiktok.com/{handle}"}
+verify_platform_config: dict = load_json_file(VERIFY_PLATFORM_FILE, {})
+
+DEFAULT_VERIFY_PLATFORM = {"label": "TikTok", "placeholder": "@yourname", "url_template": "https://tiktok.com/{handle}"}
+
+
+def get_verify_platform(guild_id: int) -> dict:
+    return verify_platform_config.get(str(guild_id), DEFAULT_VERIFY_PLATFORM)
+
 
 async def submit_tiktok_verification(guild_id: int, user: discord.abc.User, raw_handle: str) -> str:
     """Shared by the button's modal and the emoji-reaction DM flow. Returns the
-    message to show/send back to the user."""
+    message to show/send back to the user. Despite the name (kept for backward
+    compatibility with saved pending messages), this now works for whatever
+    platform an admin has configured via /verifyplatform."""
     cd_key = pkey(guild_id, user.id)
     last = verify_last_submit.get(cd_key, 0)
     remaining = VERIFY_COOLDOWN_SECONDS - (time.time() - last)
     if remaining > 0:
         return f"You can resubmit in {int(remaining // 60) + 1} minute(s)."
 
+    platform = get_verify_platform(guild_id)
     handle = raw_handle.strip()
     if not TIKTOK_HANDLE_RE.match(handle):
-        return "That doesn't look like a valid TikTok username. Try again, e.g. `@yourname`."
+        return f"That doesn't look like a valid {platform['label']} username. Try again, e.g. `{platform['placeholder']}`."
 
     review_channel_id = verify_submit_channel.get(guild_id, VERIFY_LOG_CHANNEL_ID)
     if not review_channel_id:
@@ -878,9 +904,10 @@ async def submit_tiktok_verification(guild_id: int, user: discord.abc.User, raw_
         return "The configured verify channel couldn't be found — ask an admin to run /setverify again."
 
     normalized = handle if handle.startswith("@") else f"@{handle}"
+    link = platform["url_template"].format(handle=normalized.lstrip("@")) if "{handle}" in platform.get("url_template", "") else None
     embed = discord.Embed(title="Verification pending review", color=discord.Color.gold())
     embed.add_field(name="Member", value=f"{user.mention} ({user})", inline=False)
-    embed.add_field(name="TikTok", value=f"[{normalized}](https://tiktok.com/{normalized})", inline=False)
+    embed.add_field(name=platform["label"], value=f"[{normalized}]({link})" if link else normalized, inline=False)
     embed.timestamp = discord.utils.utcnow()
     embed.set_thumbnail(url=user.display_avatar.url)
     # Machine-readable record, parsed back out by the Approve/Deny buttons —
@@ -892,17 +919,22 @@ async def submit_tiktok_verification(guild_id: int, user: discord.abc.User, raw_
     return "Thanks! Your submission has been sent to the mods for review."
 
 
-class TikTokModal(discord.ui.Modal, title="Verify with TikTok"):
-    tiktok = discord.ui.TextInput(
-        label="Your TikTok username",
-        placeholder="@yourname",
-        min_length=2,
-        max_length=30,
-        required=True,
-    )
+class TikTokModal(discord.ui.Modal):
+    def __init__(self, guild_id: int):
+        platform = get_verify_platform(guild_id)
+        super().__init__(title=f"Verify with {platform['label']}")
+        self.guild_id = guild_id
+        self.handle_input = discord.ui.TextInput(
+            label=f"Your {platform['label']} username",
+            placeholder=platform["placeholder"],
+            min_length=2,
+            max_length=30,
+            required=True,
+        )
+        self.add_item(self.handle_input)
 
     async def on_submit(self, interaction: discord.Interaction):
-        result = await submit_tiktok_verification(interaction.guild_id, interaction.user, self.tiktok.value)
+        result = await submit_tiktok_verification(self.guild_id, interaction.user, self.handle_input.value)
         await interaction.response.send_message(result, ephemeral=True)
 
 
@@ -912,7 +944,7 @@ class VerifyView(discord.ui.View):
 
     @discord.ui.button(label="Verify", style=discord.ButtonStyle.success, custom_id="verify_panel:verify")
     async def verify_button(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await interaction.response.send_modal(TikTokModal())
+        await interaction.response.send_modal(TikTokModal(interaction.guild_id))
 
 
 class VerifyReviewView(discord.ui.View):
@@ -1190,6 +1222,9 @@ with open(os.path.join(os.path.dirname(__file__), "part2.py"), "r", encoding="ut
     exec(_f.read(), globals())
 
 with open(os.path.join(os.path.dirname(__file__), "part3.py"), "r", encoding="utf-8") as _f:
+    exec(_f.read(), globals())
+
+with open(os.path.join(os.path.dirname(__file__), "part4.py"), "r", encoding="utf-8") as _f:
     exec(_f.read(), globals())
 
 client.run(TOKEN)
