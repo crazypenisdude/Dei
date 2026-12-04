@@ -562,7 +562,7 @@ async def wordle_listener(message: discord.Message):
 # free alternative: when someone @mentions the bot directly (not as part of a slash
 # command), it picks a casual, kid-like reply at random.
 CASUAL_REPLIES = [
-    "wahh helo", "uh uhm ;-;", "i dunno", "wha", "tru",
+        "wahh helo", "uh uhm ;-;", "i dunno", "wha", "tru",
     "kawai", " '_'", "wah", "fuk of", " ⩌﹏⩌",
     "(｡· ⩊ ·｡) ?", "hehe", "for realzies", "oki", "໒꒰ྀིっ˕ -｡꒱ྀི১",
     "HATE u", "wat u want>:/", "lolzers",
@@ -588,10 +588,17 @@ async def casual_mention_listener(message: discord.Message):
 _prior_on_message_p4 = client.on_message
 
 
+async def _safe_call_p4(coro_func, message: discord.Message, label: str):
+    try:
+        await coro_func(message)
+    except Exception as e:
+        print(f"[{label}] on_message listener error: {e}")
+
+
 async def _part4_on_message(message: discord.Message):
-    await _prior_on_message_p4(message)
-    await wordle_listener(message)
-    await casual_mention_listener(message)
+    await _safe_call_p4(_prior_on_message_p4, message, "part3/prior")
+    await _safe_call_p4(wordle_listener, message, "wordle")
+    await _safe_call_p4(casual_mention_listener, message, "casual_mention")
 
 
 client.on_message = _part4_on_message
